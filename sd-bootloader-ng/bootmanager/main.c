@@ -348,13 +348,15 @@ static void SimpleLinkDeinit() {
 }
 
 
-static void BoardDeinitCustom(void)
+static void BoardDeinitCustom(bool keepSdPower)
 {
   Logger_debug("Prepare board deinitialization...");
   SimpleLinkDeinit();
   watchdog_feed();
-  //Power off SD
-  MAP_GPIOPinWrite(POWER_SD_PORT, POWER_SD_PORT_MASK, POWER_SD_PORT_MASK); //SIC! 
+  //Power off SD; an SD image keeps the card powered, since a short off phase
+  //leaves the card stuck busy (the image resets it with CMD0)
+  if (!keepSdPower)
+    MAP_GPIOPinWrite(POWER_SD_PORT, POWER_SD_PORT_MASK, POWER_SD_PORT_MASK); //SIC! 
   //Power off other peripherals
   MAP_GPIOPinWrite(POWER_PORT, POWER_PORT_MASK, 0x00);
 
@@ -479,7 +481,7 @@ static uint16_t getBatteryLevel()
 static void hibernate() {
   Logger_info("Prepare hibernation");
   watchdog_stop();
-  BoardDeinitCustom();
+  BoardDeinitCustom(false);
   
   PRCMHibernateWakeupSourceEnable(PRCM_HIB_GPIO2 | PRCM_HIB_GPIO4); //enable ear wakeup interrupt
   PRCMHibernateEnter();
@@ -747,7 +749,11 @@ static bool prepareRun(sImageInfo* imageInfo, char* imagePath, uint32_t filesize
   WaitForEarpress(Config_generalSettings.waitForBoot);
   #endif
   checkBattery();
-  BoardDeinitCustom();
+  #ifndef FIXED_BOOT_IMAGE
+  BoardDeinitCustom(!imageInfo->ofwSimBL && !imageInfo->bootFlashImg && !imageInfo->ofwFix);
+  #else
+  BoardDeinitCustom(false);
+  #endif
 
   #ifdef FIXED_BOOT_IMAGE
     watchdog_start_slow();
@@ -909,7 +915,7 @@ int main()
       if (!sl_FsGetInfo(FALLBACK_IMG_FLASH_PATH, 0, &pFsFileInfo)) {
           if (pFsFileInfo.FileLen == sl_FsRead(fhandle, 0, (unsigned char *)APP_IMG_SRAM_OFFSET, pFsFileInfo.FileLen)) {
               sl_FsClose(fhandle, 0, 0, 0);
-              BoardDeinitCustom();
+              BoardDeinitCustom(false);
               Logger_info("Start fallback firmware flash:%s ...", FALLBACK_IMG_FLASH_PATH);
               Run(APP_IMG_SRAM_OFFSET);
           }
