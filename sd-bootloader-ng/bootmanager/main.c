@@ -629,6 +629,11 @@ static bool prepareRun(sImageInfo* imageInfo, char* imagePath, uint32_t filesize
       }
     } else {
       Logger_debug("Read hash from the end of the image");
+      if (filesize < 64) {
+        Logger_error("Image too short for its hash");
+        Config_generalSettings.waitForPress = true;
+        return false;
+      }
       filesize -= 64; //sha256 is 64 bytes long.
       memcpy(hashExp, (char*)(pImgRun + filesize), 64);
     }
@@ -887,6 +892,12 @@ int main()
         if (ffs_result == FR_OK) {
             uint32_t filesize = f_size(&ffile);
             Logger_debug("Read sd:%s ...", image);
+            #ifndef FIXED_BOOT_IMAGE
+            //A larger image would overwrite the bootloader itself while loading
+            if (filesize > (uint32_t)g_pfnVectors - APP_IMG_SRAM_OFFSET)
+              ffs_result = FR_INVALID_OBJECT;
+            else
+            #endif
             ffs_result = f_read(&ffile, pImgRun, filesize, &filesize);
             if (ffs_result == FR_OK) {
               f_close(&ffile);
