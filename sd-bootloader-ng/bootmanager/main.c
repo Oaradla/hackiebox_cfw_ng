@@ -436,17 +436,25 @@ static bool ReadBootInfo() {
 static bool CheckSdImages() {
   bool hasValidImage = false;
   for (uint8_t i=0; i<IMG_MAX_COUNT; i++) {
-    if (Config_imageInfos[i].ofwSimBL) {
-      Config_imageInfos[i].fileExists = ReadBootInfo();
-    } else if (Config_imageInfos[i].bootFlashImg) {
-      SimpleLinkInit();
-      Config_imageInfos[i].fileExists = FlashFileExists(Config_imageInfos[i].flashImg);
+    if (Config_imageInfos[i].ofwSimBL || Config_imageInfos[i].bootFlashImg) {
+      Config_imageInfos[i].fileExists = true; //checked when the slot is started, see main
     } else {
       Config_imageInfos[i].fileExists = SdImageExists(i);
     }
     hasValidImage |= Config_imageInfos[i].fileExists;
   }
   return hasValidImage;
+}
+static bool FlashSlotExists(uint8_t number) {
+  SimpleLinkInit();
+  return FlashFileExists(Config_imageInfos[number].flashImg);
+}
+static bool AnyImageExists() {
+  for (uint8_t i=0; i<IMG_MAX_COUNT; i++) {
+    if (Config_imageInfos[i].fileExists)
+      return true;
+  }
+  return false;
 }
 
 static bool isChargerConnected() {
@@ -830,6 +838,15 @@ int main()
       uint8_t selectedImgNum = Config_generalSettings.activeImage;
       char* image = GetImagePathById(selectedImgNum);
 
+      //The network processor starts only for a slot that needs the bootinfo or a flash image: its start is the
+      //largest load of the whole start, which an old, empty battery does not survive
+      if ((Config_imageInfos[selectedImgNum].ofwSimBL && !ReadBootInfo())
+        || (Config_imageInfos[selectedImgNum].bootFlashImg && !FlashSlotExists(selectedImgNum))) {
+        Config_imageInfos[selectedImgNum].fileExists = false;
+        if (AnyImageExists())
+          goto retrySelection;
+        goto noImage;
+      }
       if (Config_imageInfos[selectedImgNum].ofwSimBL || Config_imageInfos[selectedImgNum].bootFlashImg) {
         char* flashImage;
         if (Config_imageInfos[selectedImgNum].ofwSimBL) {
@@ -898,6 +915,7 @@ int main()
       }
       #endif
     } else {
+      noImage:
       UtilsDelayMsWD(2000);
       Logger_error("No image found");
     }
