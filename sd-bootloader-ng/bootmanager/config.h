@@ -29,6 +29,7 @@ typedef struct sGeneralSettings
   bool serialLog;
   uint8_t logLevel;
   bool logColor;
+  char stateFile[CONFIG_FLASH_PATH_MAX];
 
 } sGeneralSettings;
 typedef struct sImageInfo

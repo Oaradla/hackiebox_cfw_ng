@@ -16,7 +16,8 @@ sGeneralSettings Config_generalSettings = {
   true,  //serialLog
   #endif
   DEBUG_LOG_LEVEL,
-  false //logColor
+  false, //logColor
+  "\0"   //stateFile
 };
 sImageInfo Config_imageInfos[IMG_MAX_COUNT];
 
@@ -119,6 +120,10 @@ static void jsmn_str(const char *value, size_t len, void *user_arg) {
         uint8_t cpyLen = min(len, CONFIG_FLASH_PATH_MAX-1);
         strncpy(Config_generalSettings.ofwFixFlash, value, cpyLen);
         Config_generalSettings.ofwFixFlash[cpyLen] = '\0';
+      } else if (strcmp("stateFile", jsonValueName) == 0) {
+        uint8_t cpyLen = min(len, CONFIG_FLASH_PATH_MAX-1);
+        strncpy(Config_generalSettings.stateFile, value, cpyLen);
+        Config_generalSettings.stateFile[cpyLen] = '\0';
       }
     } else if (strncmp(jsonGroupName, "ofw", 3) == 0
       || strncmp(jsonGroupName, "cfw", 3)

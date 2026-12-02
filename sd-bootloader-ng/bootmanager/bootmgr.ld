@@ -110,4 +110,7 @@ SECTIONS
 	_eheap = .;
 
     } > SRAM2
+
+    /* The handover record lies at 0x20003FE0 (bootstate.c). */
+    ASSERT(_ebss <= 0x20003FE0, "bootloader data overlaps the handover record")
 }

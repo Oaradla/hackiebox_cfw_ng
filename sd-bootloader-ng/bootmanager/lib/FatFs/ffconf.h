@@ -15,7 +15,13 @@
 /  and optional writing functions as well. */
 
 
+/* The SD bootloader needs f_lseek() for the build block of a slot file;
+/  the preloader does not. */
+#ifdef FIXED_BOOT_IMAGE
 #define _FS_MINIMIZE	3
+#else
+#define _FS_MINIMIZE	2
+#endif
 /* This option defines minimization level to remove some basic API functions.
 /
 /   0: All basic functions are enabled.

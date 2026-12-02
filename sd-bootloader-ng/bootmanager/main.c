@@ -77,6 +77,7 @@
 
 #include "ff.h"
 #include "diskio.h"
+#include "bootstate.h"
 
 static FATFS fatfs;
 
@@ -97,6 +98,18 @@ static char imagePath[] = IMG_SD_PATH;
 static char flashPath[] = OFW_IMAGE_PATH;
 static bool slInitialized = false;
 static sBootInfoCust bootInfoData = { FW_SLOT_INVALID, FW_STATE_INVALID };
+#ifndef FIXED_BOOT_IMAGE
+//Trial start, rollback and helper runs.
+static bool bootStateValid = false;
+static sBootState bootState;
+static uint8_t bootKind = BOOTSTATE_KIND_NONE;
+//Another slot was picked by hand: the pending slot waits for the next start.
+static bool nextSlotDeferred = false;
+//Left 0: the firmware reads the word from the flash itself.
+static uint32_t bootloaderWord = 0;
+static uint8_t jsonActiveImage = 0;
+static bool FailedNextSlot(void);
+#endif
 static uint16_t checkBattery();
 //*****************************************************************************
 // Vector Table
@@ -495,6 +508,33 @@ static void hibernate() {
   PRCMHibernateEnter();
 }
 
+static void wdtResetHibernate() {
+  prebootmgr_blink_error(5, 33);
+  prebootmgr_blink_error(5, 66);
+  prebootmgr_blink_error(5, 33);
+  hibernate();
+}
+
+#ifndef FIXED_BOOT_IMAGE
+static void batteryEmptyHibernate() {
+  Logger_debug("Battery low, goto hibernation...");
+  prebootmgr_blink_error(5, 200);
+
+  //wake up by an ear or when the charger is connected
+  watchdog_stop();
+  BoardDeinitCustom(false);
+  PRCMHibernateWakeUpGPIOSelect(PRCM_HIB_GPIO17, PRCM_HIB_RISE_EDGE);
+  PRCMHibernateWakeupSourceEnable(PRCM_HIB_GPIO2 | PRCM_HIB_GPIO4 | PRCM_HIB_GPIO17);
+  PRCMHibernateEnter();
+}
+
+//The firmware marks its network processor start in the retained record (progress
+//record, marker 2): still there, the start before broke down under that load
+static bool networkStartBrokeDown() {
+  return MAP_PRCMOCRRegisterRead(0) == (14 | 2 << 20) && (MAP_PRCMOCRRegisterRead(1) & (1u << 30));
+}
+#endif
+
 static uint16_t checkBattery() {
   #ifndef FIXED_BOOT_IMAGE
   uint16_t batteryLevel = getBatteryLevel();
@@ -595,6 +635,73 @@ static uint8_t Selector(uint8_t startNumber) {
   }
   return counter;
 }
+#ifndef FIXED_BOOT_IMAGE
+//Chooses the slot to start from the boot state file. Returns
+//true when a trial start or helper run was pending.
+static bool ApplyBootState(void) {
+  bool pending = false;
+
+  bootKind = BOOTSTATE_KIND_NONE;
+  jsonActiveImage = Config_generalSettings.activeImage;
+  bootStateValid = BootState_Read(Config_generalSettings.stateFile, &bootState);
+  if (!bootStateValid)
+    return false;
+
+  if (bootState.activeSlot != BOOTSTATE_SLOT_NONE)
+    Config_generalSettings.activeImage = bootState.activeSlot;
+
+  if (bootState.nextSlot != BOOTSTATE_SLOT_NONE) {
+    pending = true;
+    if (networkStartBrokeDown() && !isChargerConnected()) {
+      //an empty battery, not the image: the try is not counted
+      Logger_info("Slot %i broke down in its network start, trial stays pending", bootState.nextSlot);
+      bootState.tries = 0;
+      BootState_Write(Config_generalSettings.stateFile, &bootState);
+      MAP_PRCMOCRRegisterWrite(0, 0);
+      MAP_PRCMOCRRegisterWrite(1, 0);
+      batteryEmptyHibernate();
+    } else if (bootState.tries == 0 && Config_imageInfos[bootState.nextSlot].fileExists) {
+      Config_generalSettings.activeImage = bootState.nextSlot;
+      bootKind = bootState.nextKind;
+    } else {
+      FailedNextSlot();
+    }
+  }
+  return pending;
+}
+
+//Counts the start of the pending slot. Called after the last check that can
+//hibernate, so a start that never happened is not used up.
+static bool CountNextSlotTry(void) {
+  bootState.tries = 1;
+  if (!BootState_Write(Config_generalSettings.stateFile, &bootState))
+    return false;
+  Logger_info("Trial/helper start of slot %i, kind %i", bootState.nextSlot, bootState.nextKind);
+  return true;
+}
+
+//The pending slot did not confirm or could not be started: return to the
+//active slot. Returns false when nothing was pending.
+static bool FailedNextSlot(void) {
+  if (!bootStateValid || nextSlotDeferred || bootState.nextSlot == BOOTSTATE_SLOT_NONE)
+    return false;
+  Logger_warn("Slot %i not confirmed, back to the active slot", bootState.nextSlot);
+  if (bootState.nextKind == BOOTSTATE_KIND_TRIAL) {
+    bootState.lastResult = BOOTSTATE_RESULT_ROLLED_BACK;
+    bootState.rolledBackBuild = BootState_ImageBuild(GetImagePathById(bootState.nextSlot));
+  } else {
+    bootState.lastResult = BOOTSTATE_RESULT_HELPER_FAILED;
+  }
+  bootState.nextSlot = BOOTSTATE_SLOT_NONE;
+  bootState.nextKind = BOOTSTATE_KIND_NONE;
+  bootState.tries = 0;
+  BootState_Write(Config_generalSettings.stateFile, &bootState);
+  bootKind = BOOTSTATE_KIND_NONE;
+  Config_generalSettings.activeImage = bootState.activeSlot != BOOTSTATE_SLOT_NONE ? bootState.activeSlot : jsonActiveImage;
+  return true;
+}
+#endif
+
 static bool prepareRun(sImageInfo* imageInfo, char* imagePath, uint32_t filesize) {
   FIL ffile;
   uint8_t ffs_result;
@@ -763,6 +870,8 @@ static bool prepareRun(sImageInfo* imageInfo, char* imagePath, uint32_t filesize
   #endif
   checkBattery();
   #ifndef FIXED_BOOT_IMAGE
+  if (bootKind != BOOTSTATE_KIND_NONE && !CountNextSlotTry())
+    return false;
   BoardDeinitCustom(!imageInfo->ofwSimBL && !imageInfo->bootFlashImg && !imageInfo->ofwFix);
   #else
   BoardDeinitCustom(false);
@@ -789,6 +898,8 @@ static bool prepareRun(sImageInfo* imageInfo, char* imagePath, uint32_t filesize
     Logger_info("Start firmware sd:%s ...", imagePath);
   #ifndef FIXED_BOOT_IMAGE
   }
+  if (!imageInfo->ofwSimBL && !imageInfo->bootFlashImg && !imageInfo->ofwFix)
+    BootState_WriteHandover(Config_generalSettings.activeImage, bootKind, bootloaderWord);
   #endif
 
   Run((unsigned long)pImgRun);
@@ -807,15 +918,16 @@ int main()
 
   Logger_info(BUILD_FULL_NAME);
   uint32_t sysResetCause = MAP_PRCMSysResetCauseGet();
-  if (sysResetCause == PRCM_WDT_RESET) {
+  bool wdtReset = (sysResetCause == PRCM_WDT_RESET);
+  if (wdtReset) {
     Logger_warn("Wakeup by WDT_Reset");
     watchdog_recovery_sequence();
-
-    prebootmgr_blink_error(5, 33);
-    prebootmgr_blink_error(5, 66);
-    prebootmgr_blink_error(5, 33);
-
-    hibernate();
+    #ifdef FIXED_BOOT_IMAGE
+    wdtResetHibernate();
+    #endif
+    //The SD bootloader decides after mounting the card: a watchdog reset
+    //during a trial start or helper run falls back to the active slot
+    //instead of hibernating.
   } else {
     Logger_info("Wakeup by cause %i", sysResetCause);
   }
@@ -834,11 +946,18 @@ int main()
     #else
     Config_ReadJsonCfg();
     if (CheckSdImages()) {
+      if (!ApplyBootState() && wdtReset)
+        wdtResetHibernate();
       uint16_t batteryLevel = checkBattery();
       Logger_debug("Battery level is %i, poweroff at %i", batteryLevel, Config_generalSettings.minBatteryLevel);
 
       retrySelection:
         Config_generalSettings.activeImage = Selector(Config_generalSettings.activeImage);
+      if (bootKind != BOOTSTATE_KIND_NONE && Config_generalSettings.activeImage != bootState.nextSlot) {
+        Logger_info("Slot %i picked by hand, slot %i stays pending", Config_generalSettings.activeImage, bootState.nextSlot);
+        bootKind = BOOTSTATE_KIND_NONE;
+        nextSlotDeferred = true;
+      }
         
       uint8_t selectedImgNum = Config_generalSettings.activeImage;
       char* image = GetImagePathById(selectedImgNum);
@@ -905,11 +1024,19 @@ int main()
               #ifdef FIXED_BOOT_IMAGE
                 prepareRun(NULL, image, filesize);
               #else
-                if (!prepareRun(&Config_imageInfos[selectedImgNum], image, filesize))
+                if (!prepareRun(&Config_imageInfos[selectedImgNum], image, filesize)) {
+                  if (FailedNextSlot())
+                    Config_generalSettings.waitForPress = false;
                   goto retrySelection;
+                }
               #endif
             } else {
                 Logger_error("Reading file failed error=%i", ffs_result);
+                #ifndef FIXED_BOOT_IMAGE
+                f_close(&ffile);
+                if (FailedNextSlot())
+                  goto retrySelection;
+                #endif
                 UtilsDelayMsWD(1000);
                 prebootmgr_blink_error(4, 500);
                 UtilsDelayMsWD(2000);
@@ -917,6 +1044,10 @@ int main()
             }
         } else {
             Logger_error("Opening file failed error=%i", ffs_result);
+            #ifndef FIXED_BOOT_IMAGE
+            if (FailedNextSlot())
+              goto retrySelection;
+            #endif
             UtilsDelayMsWD(1000);
             prebootmgr_blink_error(3, 500);
             UtilsDelayMsWD(2000);
