@@ -97,6 +97,7 @@ static char imagePath[] = IMG_SD_PATH;
 static char flashPath[] = OFW_IMAGE_PATH;
 static bool slInitialized = false;
 static sBootInfoCust bootInfoData = { FW_SLOT_INVALID, FW_STATE_INVALID };
+static uint16_t checkBattery();
 //*****************************************************************************
 // Vector Table
 extern void (*const g_pfnVectors[])(void);
@@ -306,6 +307,14 @@ static void BoardInitCustom(void)
   MAP_PinTypeGPIO(CHARGER_PIN_NUM, PIN_MODE_0, false);
   MAP_GPIODirModeSet(CHARGER_PORT, CHARGER_PORT_MASK, GPIO_DIR_MODE_IN);
 
+  Logger_init();
+  #ifndef FIXED_BOOT_IMAGE
+  //An empty battery breaks down under the load of the peripherals and restarts the box
+  //in a loop: check it before they are powered, and again under their load.
+  //ngCfg.json is not read yet: both checks use the built-in minBatteryLevel
+  checkBattery();
+  #endif
+
   //Power other peripherals
   MAP_PinTypeGPIO(POWER_PIN_NUM, PIN_MODE_0, false);
   MAP_GPIODirModeSet(POWER_PORT, POWER_PORT_MASK, GPIO_DIR_MODE_OUT);
@@ -315,9 +324,11 @@ static void BoardInitCustom(void)
   MAP_PRCMPeripheralClkEnable(PRCM_DTHE, PRCM_RUN_MODE_CLK | PRCM_SLP_MODE_CLK);
   MAP_PRCMPeripheralReset(PRCM_DTHE);
 
-  Logger_init();
-
   SdInit();
+  #ifndef FIXED_BOOT_IMAGE
+  UtilsDelayMs(20);
+  checkBattery();
+  #endif
 }
 
 static void SimpleLinkInit() {
@@ -477,7 +488,8 @@ static void hibernate() {
 static uint16_t checkBattery() {
   #ifndef FIXED_BOOT_IMAGE
   uint16_t batteryLevel = getBatteryLevel();
-  
+  Logger_debug("Battery level %i, charger %i", batteryLevel, isChargerConnected());
+
   if (!isChargerConnected() && batteryLevel < Config_generalSettings.minBatteryLevel) {
     Logger_debug("Battery low, goto hibernation...");
     prebootmgr_blink_error(2, 66);
